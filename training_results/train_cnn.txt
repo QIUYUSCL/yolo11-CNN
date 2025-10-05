@@ -1,0 +1,625 @@
+# -*- coding: utf-8 -*-
+from tensorflow.keras import layers, models, callbacks
+import numpy as np
+import cv2
+import os
+import matplotlib.pyplot as plt
+from sklearn.model_selection import train_test_split
+import datetime
+import pandas as pd
+import random
+import tensorflow as tf
+from tensorflow.keras.applications import ResNet50
+from tensorflow.keras.layers import GlobalAveragePooling2D
+from tensorflow.keras.optimizers.schedules import CosineDecay
+from tensorflow.keras.optimizers import Adam
+from sklearn.metrics import confusion_matrix
+import seaborn as sns
+
+
+plt.rcParams["font.family"] = ["SimHei"]
+plt.rcParams["axes.unicode_minus"] = False
+
+
+def image_generator(file_paths, char_dict, color_dict, batch_size=16, augment=False):
+    while True:
+        batch_X = []
+        batch_char_y = []  # 字符标签（统一为8位，蓝牌第8位用占位符）
+        batch_color_y = []
+        random.shuffle(file_paths)
+
+        for path in file_paths:
+            try:
+                # 读取图片
+                img = cv2.imdecode(np.fromfile(path, dtype=np.uint8), -1)
+                if img is None:
+                    print(f"警告：无法读取图片 {path}")
+                    continue
+                if img.shape != (80, 240, 3):
+                    img = cv2.resize(img, (240, 80))
+                img = img.astype('float32') / 255.0
+
+                # 数据增强（移除水平翻转，保留合理增强）
+                if augment:
+                    # 随机旋转
+                    angle = random.uniform(-5, 5)
+                    h, w = img.shape[:2]
+                    M = cv2.getRotationMatrix2D((w / 2, h / 2), angle, 1)
+                    img = cv2.warpAffine(img, M, (w, h), borderMode=cv2.BORDER_REPLICATE)
+
+                    # 亮度/对比度调整
+                    if random.random() > 0.5:
+                        alpha = random.uniform(0.8, 1.2)  # 对比度
+                        beta = random.uniform(-20, 20)  # 亮度
+                        img = cv2.convertScaleAbs(img * 255.0, alpha=alpha, beta=beta) / 255.0
+
+                    # 高斯噪声
+                    if random.random() > 0.5:
+                        noise = np.random.normal(0, random.uniform(0.01, 0.05), img.shape)
+                        img = np.clip(img + noise, 0, 1)
+
+                    # 轻微模糊
+                    if random.random() > 0.3:
+                        kernel_size = random.choice([3, 5])
+                        img = cv2.GaussianBlur(img, (kernel_size, kernel_size), 0)
+
+                # 解析文件名
+                filename = os.path.basename(path)
+                if "_" not in filename:
+                    print(f"警告：文件名 {filename} 缺少颜色前缀，跳过")
+                    continue
+                color_part, char_part = filename.split("_", 1)
+                if color_part not in color_dict:
+                    print(f"警告：颜色 {color_part} 不在颜色字典中，跳过")
+                    continue
+
+                # 根据颜色确定字符长度
+                if color_part == "蓝":
+                    required_len = 7
+                    placeholder = char_dict["_"]  # 占位符标签
+                elif color_part == "绿":
+                    required_len = 8
+                    placeholder = None
+                else:
+                    continue
+
+                # 验证字符长度
+                if len(char_part) < required_len:
+                    print(f"警告：{color_part}牌字符部分 {char_part} 长度不足{required_len}，跳过")
+                    continue
+
+                # 提取有效字符并转换为标签
+                char_label = []
+                valid = True
+                for i, char in enumerate(char_part[:required_len]):
+                    if char not in char_dict:
+                        print(f"警告：{char_part} 第{i + 1}个字符 '{char}' 无效，跳过")
+                        valid = False
+                        break
+                    char_label.append(char_dict[char])
+                if not valid:
+                    continue
+
+                # 蓝牌补充占位符至8位
+                if color_part == "蓝":
+                    char_label.append(placeholder)
+
+                # 确保最终标签长度为8
+                if len(char_label) != 8:
+                    continue
+
+                # 收集数据
+                batch_X.append(img)
+                batch_char_y.append(char_label)
+                batch_color_y.append(color_dict[color_part])
+
+                # 批次满时返回
+                if len(batch_X) == batch_size:
+                    yield np.array(batch_X), [np.array(batch_char_y)[:, i] for i in range(8)] + [
+                        np.array(batch_color_y)]
+                    batch_X = []
+                    batch_char_y = []
+                    batch_color_y = []
+            except Exception as e:
+                print(f"处理图片 {path} 时出错: {str(e)}")
+
+
+def masked_sparse_categorical_crossentropy(y_true, y_pred):
+    """自定义损失：忽略蓝牌第8位占位符"""
+    mask = tf.not_equal(y_true, 65)  # 占位符索引65不计算损失
+    loss = tf.keras.losses.sparse_categorical_crossentropy(y_true, y_pred, from_logits=False)
+    loss = loss * tf.cast(mask, tf.float32)
+    return tf.reduce_mean(loss)
+
+
+def plot_confusion_matrix(cm, labels, output_path, title):
+    """绘制混淆矩阵热力图"""
+    plt.figure(figsize=(12, 10))
+    sns.heatmap(cm, annot=True, fmt='d', cmap='Blues', xticklabels=labels, yticklabels=labels,
+                annot_kws={"size": 8}, cbar=False)
+    plt.title(title)
+    plt.ylabel('真实标签')
+    plt.xlabel('预测标签')
+    plt.tight_layout()
+    plt.savefig(output_path, dpi=150)
+    plt.close()
+
+
+def train(epochs, batch_size, data_path):
+    # 字符字典
+    char_dict = {"京": 0, "沪": 1, "津": 2, "渝": 3, "冀": 4, "晋": 5, "蒙": 6, "辽": 7, "吉": 8, "黑": 9, "苏": 10,
+                 "浙": 11, "皖": 12, "闽": 13, "赣": 14, "鲁": 15, "豫": 16, "鄂": 17, "湘": 18, "粤": 19, "桂": 20,
+                 "琼": 21, "川": 22, "贵": 23, "云": 24, "藏": 25, "陕": 26, "甘": 27, "青": 28, "宁": 29, "新": 30,
+                 "0": 31, "1": 32, "2": 33, "3": 34, "4": 35, "5": 36, "6": 37, "7": 38, "8": 39, "9": 40,
+                 "A": 41, "B": 42, "C": 43, "D": 44, "E": 45, "F": 46, "G": 47, "H": 48, "J": 49, "K": 50,
+                 "L": 51, "M": 52, "N": 53, "P": 54, "Q": 55, "R": 56, "S": 57, "T": 58, "U": 59, "V": 60,
+                 "W": 61, "X": 62, "Y": 63, "Z": 64, "_": 65}
+    color_dict = {"蓝": 0, "绿": 1}
+    output_dir = "training_result"
+    os.makedirs(output_dir, exist_ok=True)
+
+    # 日志初始化
+    log_file = os.path.join(output_dir, "training_log.txt")
+    with open(log_file, "w") as f:
+        f.write(f"训练开始时间: {datetime.datetime.now().strftime('%Y-%m-%d %H:%M:%S')}\n")
+        f.write(f"输出目录: {output_dir}\n")
+        f.write(f"数据集路径: {data_path}\n")
+
+    # 数据集路径处理
+    pic_paths = [os.path.join(data_path, name) for name in sorted(os.listdir(data_path)) if
+                 name.lower().endswith(('.jpg', '.png'))]
+    n = len(pic_paths)
+    if n == 0:
+        raise ValueError(f"数据集路径 {data_path} 中未找到图片文件")
+    print(f"开始准备 {n} 张图片的生成器...")
+
+    # 统计蓝绿牌比例并提取颜色标签（用于分层抽样）
+    colors = []
+    for p in pic_paths:
+        filename = os.path.basename(p)
+        if "蓝" in filename:
+            colors.append(0)
+        elif "绿" in filename:
+            colors.append(1)
+        else:
+            colors.append(-1)  # 无效样本标记
+    # 过滤无效样本
+    valid_indices = [i for i, c in enumerate(colors) if c != -1]
+    pic_paths = [pic_paths[i] for i in valid_indices]
+    colors = [colors[i] for i in valid_indices]
+    n = len(pic_paths)
+    blue_count = sum(1 for c in colors if c == 0)
+    green_count = n - blue_count
+    print(f"数据集统计：蓝牌 {blue_count} 张，绿牌 {green_count} 张，比例 {blue_count / n:.2f}/{green_count / n:.2f}")
+
+    # 按颜色分层划分训练集和验证集
+    train_paths, val_paths = train_test_split(
+        pic_paths,
+        test_size=0.2,
+        random_state=42,
+        stratify=colors
+    )
+
+    # 创建数据生成器
+    train_gen = image_generator(train_paths, char_dict, color_dict, batch_size, augment=True)
+    val_gen = image_generator(val_paths, char_dict, color_dict, batch_size)
+
+    # 计算迭代次数
+    steps_per_epoch = len(train_paths) // batch_size
+    validation_steps = len(val_paths) // batch_size
+
+    # 模型定义（为不同字符位置添加独立特征层）
+    Input = layers.Input((80, 240, 3))
+    base_model = ResNet50(weights='imagenet', include_top=False, input_tensor=Input)
+    x = base_model.output
+    x = GlobalAveragePooling2D()(x)
+    shared = layers.Dense(1024, activation='relu', kernel_regularizer=tf.keras.regularizers.l2(1e-4))(x)
+    shared = layers.Dropout(0.3)(shared)
+
+    # 字符输出分支（每个位置独立Dense层）
+    char_outputs = []
+    for i in range(8):
+        if i == 0:  # 省份简称专用分支
+            branch = layers.Dense(256, activation='relu')(shared)
+        elif 1 <= i <= 2:  # 字母专用分支
+            branch = layers.Dense(128, activation='relu')(shared)
+        else:  # 数字字母混合分支
+            branch = layers.Dense(128, activation='relu')(shared)
+        char_outputs.append(layers.Dense(66, activation='softmax', name=f'c{i + 1}')(branch))
+
+    # 颜色输出分支
+    color_branch = layers.Dense(64, activation='relu')(shared)
+    color_output = layers.Dense(1, activation='sigmoid', name='color')(color_branch)
+
+    model = models.Model(inputs=Input, outputs=char_outputs + [color_output])
+    for layer in base_model.layers[:100]:
+        layer.trainable = False
+    model.summary()
+    with open(os.path.join(output_dir, "model_summary.txt"), "w") as f:
+        model.summary(print_fn=lambda x: f.write(x + '\n'))
+
+    # 编译模型
+    losses = {
+        **{f'c{i + 1}': 'sparse_categorical_crossentropy' for i in range(7)},
+        'c8': masked_sparse_categorical_crossentropy,
+        'color': 'binary_crossentropy'
+    }
+    metrics = [
+                  {f'c{i + 1}': 'accuracy'} for i in range(8)  # 前8个字符输出的指标
+              ] + [{'color': 'accuracy'}]  # 最后1个颜色输出的指标
+
+    lr_schedule = CosineDecay(initial_learning_rate=1e-3, decay_steps=steps_per_epoch * epochs, alpha=1e-5)
+    optimizer = Adam(learning_rate=lr_schedule)
+
+    model.compile(
+        optimizer=optimizer,
+        loss=losses,
+        metrics=metrics
+    )
+
+    # 训练回调
+    callbacks_list = [
+        callbacks.ModelCheckpoint(
+            filepath=os.path.join(output_dir, 'best_model.h5'),
+            monitor='val_color_accuracy',
+            save_best_only=True,
+            verbose=1
+        ),
+        callbacks.EarlyStopping(
+            monitor='val_color_accuracy',
+            patience=10,
+            restore_best_weights=True,
+            verbose=1
+        ),
+        callbacks.CSVLogger(os.path.join(output_dir, 'training_log.csv'))
+    ]
+
+    # 开始训练
+    print("开始训练模型...")
+    history = model.fit(
+        train_gen,
+        steps_per_epoch=steps_per_epoch,
+        validation_data=val_gen,
+        validation_steps=validation_steps,
+        epochs=epochs,
+        callbacks=callbacks_list,
+        verbose=1
+    )
+
+    # 保存模型与结果分析
+    model.save(os.path.join(output_dir, 'final_model.h5'))
+    print(f"最终模型已保存到 {os.path.join(output_dir, 'final_model.h5')}")
+    plot_training_history(history, output_dir)
+
+    # 验证集分析
+    val_samples = np.random.choice(val_paths, min(1000, len(val_paths)), replace=False)
+    X_val, y_val, y_color = [], [], []
+    for path in val_samples:
+        try:
+            img = cv2.imdecode(np.fromfile(path, dtype=np.uint8), -1)
+            if img.shape != (80, 240, 3):
+                img = cv2.resize(img, (240, 80))
+            img = img.astype('float32') / 255.0
+            filename = os.path.basename(path)
+            if "_" in filename:
+                color_part, char_part = filename.split("_", 1)
+                if color_part == "蓝" and len(char_part) >= 7:
+                    valid_chars = [c for c in char_part[:7] if c in char_dict]
+                    if len(valid_chars) == 7:
+                        label = [char_dict[c] for c in valid_chars] + [char_dict["_"]]
+                        X_val.append(img)
+                        y_val.append(label)
+                        y_color.append(color_dict[color_part])
+                elif color_part == "绿" and len(char_part) >= 8:
+                    valid_chars = [c for c in char_part[:8] if c in char_dict]
+                    if len(valid_chars) == 8:
+                        label = [char_dict[c] for c in valid_chars]
+                        X_val.append(img)
+                        y_val.append(label)
+                        y_color.append(color_dict[color_part])
+        except Exception as e:
+            print(f"处理验证样本 {path} 时出错: {str(e)}")
+            continue
+    X_val, y_val, y_color = np.array(X_val), np.array(y_val), np.array(y_color)
+    if len(X_val) > 0:
+        analyze_training_results(history, output_dir, X_val, y_val, y_color, char_dict, val_samples, color_dict)
+    else:
+        print("警告：未获取到有效验证样本，跳过结果分析")
+
+    with open(log_file, "a") as f:
+        f.write(f"训练结束时间: {datetime.datetime.now().strftime('%Y-%m-%d %H:%M:%S')}\n")
+        f.write("训练完成!\n")
+
+
+def resume_training(pretrained_model_path, epochs_to_continue, batch_size, data_path):
+    char_dict = {"京": 0, "沪": 1, "津": 2, "渝": 3, "冀": 4, "晋": 5, "蒙": 6, "辽": 7, "吉": 8, "黑": 9, "苏": 10,
+                 "浙": 11, "皖": 12, "闽": 13, "赣": 14, "鲁": 15, "豫": 16, "鄂": 17, "湘": 18, "粤": 19, "桂": 20,
+                 "琼": 21, "川": 22, "贵": 23, "云": 24, "藏": 25, "陕": 26, "甘": 27, "青": 28, "宁": 29, "新": 30,
+                 "0": 31, "1": 32, "2": 33, "3": 34, "4": 35, "5": 36, "6": 37, "7": 38, "8": 39, "9": 40,
+                 "A": 41, "B": 42, "C": 43, "D": 44, "E": 45, "F": 46, "G": 47, "H": 48, "J": 49, "K": 50,
+                 "L": 51, "M": 52, "N": 53, "P": 54, "Q": 55, "R": 56, "S": 57, "T": 58, "U": 59, "V": 60,
+                 "W": 61, "X": 62, "Y": 63, "Z": 64, "_": 65}
+    color_dict = {"蓝": 0, "绿": 1}
+
+    output_dir = "training_result"
+    os.makedirs(output_dir, exist_ok=True)
+
+    if not os.path.exists(pretrained_model_path):
+        raise FileNotFoundError(f"模型文件 {pretrained_model_path} 不存在")
+    model = models.load_model(
+        pretrained_model_path,
+        custom_objects={
+            'masked_sparse_categorical_crossentropy': masked_sparse_categorical_crossentropy
+        }
+    )
+    print(f"已加载预训练模型: {pretrained_model_path}")
+
+    # 数据集处理
+    pic_paths = [os.path.join(data_path, name) for name in sorted(os.listdir(data_path)) if
+                 name.lower().endswith(('.jpg', '.png'))]
+    if not pic_paths:
+        raise ValueError(f"数据集路径 {data_path} 中未找到图片文件")
+
+    # 提取颜色标签用于分层抽样
+    colors = []
+    for p in pic_paths:
+        filename = os.path.basename(p)
+        if "蓝" in filename:
+            colors.append(0)
+        elif "绿" in filename:
+            colors.append(1)
+        else:
+            colors.append(-1)
+    valid_indices = [i for i, c in enumerate(colors) if c != -1]
+    pic_paths = [pic_paths[i] for i in valid_indices]
+    colors = [colors[i] for i in valid_indices]
+
+    train_paths, val_paths = train_test_split(
+        pic_paths,
+        test_size=0.2,
+        random_state=42,
+        stratify=colors
+    )
+    train_gen = image_generator(train_paths, char_dict, color_dict, batch_size, augment=True)
+    val_gen = image_generator(val_paths, char_dict, color_dict, batch_size)
+
+    steps_per_epoch = len(train_paths) // batch_size
+    validation_steps = len(val_paths) // batch_size
+
+    callbacks_list = [
+        callbacks.ModelCheckpoint(
+            filepath=os.path.join(output_dir, 'best_model.h5'),
+            monitor='val_color_accuracy',
+            save_best_only=True,
+            verbose=1
+        ),
+        callbacks.EarlyStopping(
+            monitor='val_color_accuracy',
+            patience=10,
+            restore_best_weights=True,
+            verbose=1
+        ),
+        callbacks.CSVLogger(os.path.join(output_dir, 'training_log.csv'), append=True)
+    ]
+
+    print(f"开始继续训练，额外训练 {epochs_to_continue} 轮...")
+    history = model.fit(
+        train_gen,
+        steps_per_epoch=steps_per_epoch,
+        validation_data=val_gen,
+        validation_steps=validation_steps,
+        epochs=epochs_to_continue,
+        callbacks=callbacks_list,
+        verbose=1
+    )
+
+    model.save(os.path.join(output_dir, 'final_model.h5'))
+    print(f"继续训练后的模型已保存到 {os.path.join(output_dir, 'final_model.h5')}")
+    plot_training_history(history, output_dir)
+
+    # 验证集分析
+    val_samples = np.random.choice(val_paths, min(1000, len(val_paths)), replace=False)
+    X_val, y_val, y_color = [], [], []
+    for path in val_samples:
+        try:
+            img = cv2.imdecode(np.fromfile(path, dtype=np.uint8), -1)
+            if img.shape != (80, 240, 3):
+                img = cv2.resize(img, (240, 80))
+            img = img.astype('float32') / 255.0
+            filename = os.path.basename(path)
+            if "_" in filename:
+                color_part, char_part = filename.split("_", 1)
+                if color_part == "蓝" and len(char_part) >= 7:
+                    valid_chars = [c for c in char_part[:7] if c in char_dict]
+                    if len(valid_chars) == 7:
+                        label = [char_dict[c] for c in valid_chars] + [char_dict["_"]]
+                        X_val.append(img)
+                        y_val.append(label)
+                        y_color.append(color_dict[color_part])
+                elif color_part == "绿" and len(char_part) >= 8:
+                    valid_chars = [c for c in char_part[:8] if c in char_dict]
+                    if len(valid_chars) == 8:
+                        label = [char_dict[c] for c in valid_chars]
+                        X_val.append(img)
+                        y_val.append(label)
+                        y_color.append(color_dict[color_part])
+        except Exception as e:
+            print(f"处理验证样本 {path} 时出错: {str(e)}")
+            continue
+    X_val, y_val, y_color = np.array(X_val), np.array(y_val), np.array(y_color)
+    if len(X_val) > 0:
+        analyze_training_results(history, output_dir, X_val, y_val, y_color, char_dict, val_samples, color_dict)
+    else:
+        print("警告：未获取到有效验证样本，跳过结果分析")
+
+
+def plot_training_history(history, output_dir):
+    plt.figure(figsize=(15, 10))
+    plt.subplot(2, 3, 1)
+    plt.plot(history.history['loss'], label='训练损失')
+    plt.plot(history.history['val_loss'], label='验证损失')
+    plt.title('模型损失')
+    plt.ylabel('损失')
+    plt.xlabel('周期')
+    plt.legend()
+    plt.grid(True)
+
+    plt.subplot(2, 3, 2)
+    plt.plot(history.history['c1_accuracy'], label='训练准确率')
+    plt.plot(history.history['val_c1_accuracy'], label='验证准确率')
+    plt.title('第一个字符准确率')
+    plt.ylabel('准确率')
+    plt.xlabel('周期')
+    plt.legend()
+    plt.grid(True)
+
+    plt.subplot(2, 3, 3)
+    plt.plot(history.history['c8_accuracy'], label='训练准确率')
+    plt.plot(history.history['val_c8_accuracy'], label='验证准确率')
+    plt.title('第八个字符准确率')
+    plt.ylabel('准确率')
+    plt.xlabel('周期')
+    plt.legend()
+    plt.grid(True)
+
+    train_acc = np.mean([history.history[f'c{i}_accuracy'] for i in range(1, 9)], axis=0)
+    val_acc = np.mean([history.history[f'val_c{i}_accuracy'] for i in range(1, 9)], axis=0)
+    plt.subplot(2, 3, 4)
+    plt.plot(train_acc, label='训练准确率')
+    plt.plot(val_acc, label='验证准确率')
+    plt.title('平均字符准确率')
+    plt.ylabel('准确率')
+    plt.xlabel('周期')
+    plt.legend()
+    plt.grid(True)
+
+    plt.subplot(2, 3, 5)
+    plt.plot(history.history['color_accuracy'], label='训练准确率')
+    plt.plot(history.history['val_color_accuracy'], label='验证准确率')
+    plt.title('颜色分类准确率')
+    plt.ylabel('准确率')
+    plt.xlabel('周期')
+    plt.legend()
+    plt.grid(True)
+
+    plt.tight_layout()
+    plt.savefig(os.path.join(output_dir, 'training_history.png'), dpi=150)
+    plt.close()
+
+
+def analyze_training_results(history, output_dir, X_val, y_val, y_color, char_dict, val_samples, color_dict):
+    reverse_char_dict = {v: k for k, v in char_dict.items()}
+    reverse_color_dict = {v: k for k, v in color_dict.items()}
+    char_labels = [reverse_char_dict[i] for i in range(66)]
+    color_labels = [reverse_color_dict[i] for i in range(2)]
+
+    # 保存训练指标
+    metrics_file = os.path.join(output_dir, "training_metrics.txt")
+    with open(metrics_file, "w") as f:
+        best_val_char_acc = max(history.history['val_c1_accuracy'])
+        best_char_epoch = np.argmax(history.history['val_c1_accuracy']) + 1
+        f.write(f"最佳验证准确率 (第一个字符): {best_val_char_acc:.4f} (周期 {best_char_epoch})\n")
+
+        f.write("\n每个字符的最终验证准确率:\n")
+        for i in range(1, 9):
+            acc = history.history[f'val_c{i}_accuracy'][-1]
+            f.write(f"字符 {i}: {acc:.4f}\n")
+
+        avg_char_acc = np.mean([history.history[f'val_c{i}_accuracy'][-1] for i in range(1, 9)])
+        f.write(f"\n平均字符验证准确率: {avg_char_acc:.4f}\n")
+
+        best_val_color_acc = max(history.history['val_color_accuracy'])
+        best_color_epoch = np.argmax(history.history['val_color_accuracy']) + 1
+        f.write(f"\n最佳颜色验证准确率: {best_val_color_acc:.4f} (周期 {best_color_epoch})\n")
+        f.write(f"最终颜色验证准确率: {history.history['val_color_accuracy'][-1]:.4f}\n")
+        f.write(f"\n最终验证总损失: {history.history['val_loss'][-1]:.4f}\n")
+
+    # 绘制预测样例
+    plt.figure(figsize=(15, 12))
+    sample_indices = np.random.choice(len(X_val), 8, replace=False) if len(X_val) > 8 else range(len(X_val))
+    for i, idx in enumerate(sample_indices):
+        img = X_val[idx]
+        true_char_labels = y_val[idx]
+        true_color_label = y_color[idx]
+
+        path = val_samples[idx]
+        filename = os.path.basename(path)
+        color_part = filename.split("_", 1)[0] if "_" in filename else "未知"
+        true_color = color_part if color_part in color_dict else "未知"
+
+        true_chars = ''.join([reverse_char_dict[label] for label in true_char_labels])
+        if true_color == "蓝":
+            true_chars = true_chars[:7]
+
+        # 单样本预测（样例展示用）
+        predictions = history.model.predict(np.expand_dims(img, axis=0))
+        char_predictions = predictions[:8]
+        color_prediction = predictions[8]
+
+        pred_char_labels = [np.argmax(pred[0]) for pred in char_predictions]
+        pred_color_idx = 1 if color_prediction[0] > 0.5 else 0
+        pred_color = reverse_color_dict[pred_color_idx]
+
+        pred_chars = ''.join([reverse_char_dict[label] for label in pred_char_labels])
+        if pred_color == "蓝":
+            pred_chars = pred_chars[:7]
+
+        plt.subplot(3, 4, i + 1)
+        plt.imshow(img)
+        plt.title(
+            f"真实: {true_color} {true_chars}\n预测: {pred_color} {pred_chars}",
+            fontsize=9
+        )
+        plt.axis('off')
+
+    plt.tight_layout()
+    plt.savefig(os.path.join(output_dir, 'prediction_examples.png'), dpi=150)
+    plt.close()
+
+    # 批量预测（提升效率）
+    print("开始批量预测验证集...")
+    predictions = history.model.predict(X_val, verbose=1)
+    char_predictions = predictions[:8]  # 8个字符的预测结果 (8, N, 66)
+    color_predictions = predictions[8]  # 颜色预测结果 (N, 1)
+
+    # 按字符位置生成混淆矩阵
+    for pos in range(8):
+        true_pos = y_val[:, pos]
+        pred_pos = np.argmax(char_predictions[pos], axis=-1)  # 批量取最大值索引
+        cm = confusion_matrix(true_pos, pred_pos, labels=list(range(66)))
+        # 保存txt和热力图
+        np.savetxt(os.path.join(output_dir, f'confusion_matrix_pos_{pos + 1}.txt'), cm, fmt='%d')
+        plot_confusion_matrix(
+            cm,
+            char_labels,
+            os.path.join(output_dir, f'confusion_matrix_pos_{pos + 1}.png'),
+            f'第{pos + 1}位字符混淆矩阵'
+        )
+
+    # 颜色混淆矩阵
+    true_colors = y_color
+    pred_colors = (color_predictions > 0.5).astype(int).flatten()  # 批量转换
+    cm_color = confusion_matrix(true_colors, pred_colors, labels=[0, 1])
+    np.savetxt(os.path.join(output_dir, 'confusion_matrix_color.txt'), cm_color, fmt='%d')
+    plot_confusion_matrix(
+        cm_color,
+        color_labels,
+        os.path.join(output_dir, 'confusion_matrix_color.png'),
+        '车牌颜色混淆矩阵'
+    )
+
+    # 保存Excel日志
+    try:
+        log_df = pd.read_csv(os.path.join(output_dir, 'training_log.csv'))
+        log_df.to_excel(os.path.join(output_dir, 'training_log.xlsx'), index=False)
+    except Exception as e:
+        print(f"保存Excel日志时出错: {str(e)}，可通过 'pip install openpyxl' 解决")
+
+
+if __name__ == '__main__':
+    # 训练参数（可根据GPU内存调整batch_size）
+    train(
+        epochs=20,
+        batch_size=4,  # 批次大小从4增至8（若GPU内存不足可改回4）
+        data_path=r"ccpd/new_ccpd"  # 数据集路径，根据实际情况修改
+    )
